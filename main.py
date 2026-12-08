@@ -21,6 +21,23 @@ from urllib.parse import quote, unquote
 
 # utilities
 
+VERSION = "1.0.0"
+
+SYSTEM_NAMES = MappingProxyType({
+    "Darwin": "macOS",
+    "Linux": "Linux",
+    "Windows": "Windows",
+})
+
+MODE_ENCODER_NAMES = MappingProxyType({
+    "nvenc_vram": "h264_nvenc_(vram)",
+    "nvenc_hybrid": "h264_nvenc_(hybrid)",
+    "videotoolbox_hw": "h264_videotoolbox_(hw)",
+    "videotoolbox_sw": "h264_videotoolbox_(sw)",
+    "libx264": "libx264",
+})
+
+
 class ProcessingError(RuntimeError):
     pass
 
@@ -66,7 +83,7 @@ def correct_hls_version(m3u8_path, target_version):
         return False
 
 
-def run_command(args, timeout=None):
+def run_command(args, timeout=None, quiet=False):
     try:
         result = subprocess.run(args, shell=False, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
@@ -78,9 +95,26 @@ def run_command(args, timeout=None):
         result = subprocess.CompletedProcess(args, 124, "", f"{stderr}\nHardware probe timed out.")
     except OSError as exc:
         raise ProcessingError(f"Cannot run {args[0]}: {exc}") from exc
-    if result.stderr.strip():
+    if not quiet and result.stderr.strip():
         print_colored(result.stderr.rstrip(), Fore.LIGHTRED_EX if result.returncode else Fore.LIGHTYELLOW_EX)
     return result
+
+
+def get_system_name():
+    system = platform.system()
+    return SYSTEM_NAMES.get(system, system or "unknown")
+
+
+def query_ffmpeg_version():
+    try:
+        result = run_command(["ffmpeg", "-hide_banner", "-version"], quiet=True)
+    except ProcessingError:
+        return "unknown"
+    if result.returncode:
+        return "unknown"
+    first_line = next((line.strip() for line in result.stdout.splitlines() if line.strip()), "")
+    match = re.match(r"ffmpeg\s+version\s+([^\s,|]+)", first_line, re.IGNORECASE)
+    return match.group(1) if match else "unknown"
 
 
 def compact_fields(line):
@@ -92,6 +126,13 @@ def language_path_tag(language):
             r"(?:[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*|[ixIX](?:-[A-Za-z0-9]{1,8})+)", language):
         return language
     return "und"
+
+
+def natural_sort_key(path):
+    return [
+        int(part) if part.isdigit() else part.casefold()
+        for part in re.split(r"([0-9]+)", os.path.basename(path))
+    ]
 
 
 # validator
@@ -364,11 +405,46 @@ def validate_hls_files(path, before):
         raise ProcessingError(f"Invalid .hls playlist: {path}")
     if any(d.quantize(Decimal("1"), rounding=ROUND_HALF_UP) > target for d in durations):
         raise ProcessingError(f"Segment exceeds target duration: {path}")
-    return durations, segments
+    return durations, segments, target
+
+
+def measure_playlist_bitrates(durations, segments, target):
+    segment_bits = [Decimal(os.path.getsize(segment_path) * 8) for _, segment_path in segments]
+    total_bits = sum(segment_bits, Decimal(0))
+    total_duration = sum(durations, Decimal(0))
+    if total_duration <= 0 or total_bits <= 0:
+        raise ProcessingError("Cannot compute playlist bitrates from empty segments.")
+
+    avg_rate = total_bits / total_duration
+    min_window = target * Decimal("0.5")
+    max_window = target * Decimal("1.5")
+    peak_rate = Decimal(0)
+    count = len(durations)
+
+    for start_idx in range(count):
+        window_duration = Decimal(0)
+        window_bits = Decimal(0)
+        for end_idx in range(start_idx, count):
+            window_duration += durations[end_idx]
+            window_bits += segment_bits[end_idx]
+            if window_duration > max_window:
+                break
+            if window_duration >= min_window:
+                rate = window_bits / window_duration
+                if rate > peak_rate:
+                    peak_rate = rate
+
+    if peak_rate <= 0:
+        peak_rate = avg_rate
+    peak_rate = max(peak_rate, avg_rate)
+
+    avg_bitrate = max(1, int(avg_rate.to_integral_value(rounding=ROUND_HALF_UP)))
+    peak_bitrate = max(avg_bitrate, int(peak_rate.to_integral_value(rounding=ROUND_CEILING)))
+    return peak_bitrate, avg_bitrate
 
 
 def validate_hls(path, before, expected, source_origin, media_type):
-    durations, segments = validate_hls_files(path, before)
+    durations, segments, target = validate_hls_files(path, before)
     timelines = probe_timeline(path, "v:0" if media_type == "video" else "a:0")
     if len(timelines) != 1:
         raise ProcessingError(f"Expected exactly one {media_type} stream: {path}")
@@ -378,11 +454,23 @@ def validate_hls(path, before, expected, source_origin, media_type):
     if abs(duration - (actual["end"] - actual["start"])) > tolerance:
         raise ProcessingError(f"Playlist duration does not match packet timeline: {path}")
     validate_decode_samples(path, media_type, durations, actual, segments)
+    peak_bitrate, avg_bitrate = measure_playlist_bitrates(durations, segments, target)
     validation_name = os.path.basename(os.path.dirname(path))
-    print_colored(f"Validated {validation_name}: offset {offset:+.3f}s, duration {duration:.3f}s.", Fore.LIGHTMAGENTA_EX)
+    print_colored(
+        f"Validated {validation_name}: offset {offset:+.3f}s, duration {duration:.3f}s, "
+        f"avg {avg_bitrate // 1000} kbps, peak {peak_bitrate // 1000} kbps.",
+        Fore.LIGHTMAGENTA_EX
+    )
     step = actual["min_step"]
     frame_rate = f"{Decimal(1) / step:.3f}" if step and media_type == "video" else None
-    return {"duration": duration, "frame_rate": frame_rate, "offset": offset, "tolerance": tolerance}
+    return {
+        "duration": duration,
+        "frame_rate": frame_rate,
+        "offset": offset,
+        "tolerance": tolerance,
+        "peak_bitrate": peak_bitrate,
+        "avg_bitrate": avg_bitrate,
+    }
 
 
 def vtt_seconds(timestamp):
@@ -393,36 +481,101 @@ def vtt_seconds(timestamp):
     return Decimal(hours) * 3600 + Decimal(minutes) * 60 + Decimal(seconds)
 
 
-def validate_vtt(path, expected, source_origin, presentation_duration):
+def validate_vtt(path, expected, source_origin, presentation_duration, allow_empty_cues=False):
     with open(path, encoding="utf-8-sig") as source:
         content = source.read()
-    blocks = re.split(r"\n[ \t]*\n", content.strip())
-    if not blocks[0] or not re.fullmatch(r"WEBVTT(?:[ \t].*)?", blocks[0].splitlines()[0]):
+    blocks = re.split(r"\r?\n(?:[ \t]*\r?\n)+", content.strip())
+    if not blocks or not blocks[0] or not re.fullmatch(r"WEBVTT(?:[ \t].*)?", blocks[0].splitlines()[0]):
         raise ProcessingError(f"Invalid WebVTT header: {path}")
-    cues = []
+    raw_cues = []
+    visible_cues = []
     for block in blocks[1:]:
         lines = block.splitlines()
+        if not lines:
+            continue
         if re.match(r"NOTE(?:[ \t]|$)", lines[0]) or lines[0] in ("STYLE", "REGION"):
             continue
         timing_index = 0 if VTT_TIMING.fullmatch(lines[0]) else 1
         match = VTT_TIMING.fullmatch(lines[timing_index]) if len(lines) > timing_index else None
-        if not match or len(lines) <= timing_index + 1:
+        if not match:
             raise ProcessingError(f"Malformed WebVTT cue: {path}")
+        payload_lines = lines[timing_index + 1:]
+        has_text = any(line.strip() for line in payload_lines)
         start, end = vtt_seconds(match["start"]), vtt_seconds(match["end"])
-        if end <= start or (cues and start < cues[-1][0]):
+        if end < start:
             raise ProcessingError(f"Invalid WebVTT cue interval: {path}")
         if end > presentation_duration + Decimal("0.010"):
             raise ProcessingError(f"WebVTT cue exceeds presentation duration: {path}")
-        cues.append((start, end))
+        if not allow_empty_cues:
+            if not has_text:
+                raise ProcessingError(f"Empty WebVTT cue payload: {path}")
+            if end <= start or (visible_cues and start < visible_cues[-1][0]):
+                raise ProcessingError(f"Invalid WebVTT cue interval: {path}")
+        raw_cues.append((start, end))
+        if has_text and end > start:
+            visible_cues.append((start, end))
+    checked_cues = raw_cues if allow_empty_cues else visible_cues
     if expected:
-        actual = {"start": cues[0][0], "end": max(end for _, end in cues)} if cues else None
+        actual = (
+            {"start": min(s for s, _ in checked_cues), "end": max(e for _, e in checked_cues)}
+            if checked_cues else None
+        )
         validate_coverage(actual, expected, source_origin, Decimal("0.010"))
-    elif cues:
+    elif checked_cues:
         raise ProcessingError(f"Unexpected WebVTT cues: {path}")
-    return len(cues)
+    visible_expected = (
+        {
+            "start": min(s for s, _ in visible_cues) + source_origin,
+            "end": max(e for _, e in visible_cues) + source_origin,
+        }
+        if visible_cues else None
+    )
+    return visible_expected
 
 
 # hardware
+
+HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67", "smpte428"})
+
+NVDEC_CAPABILITIES = MappingProxyType({
+    "h264": (frozenset({"yuv420p", "yuvj420p", "nv12"}), 4096, 4096),
+    "hevc": (frozenset({"yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le",
+                        "yuv420p12le", "yuv444p", "yuvj444p", "yuv444p10le", "yuv444p12le"}), 8192, 8192),
+    "av1": (frozenset({"yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le"}), 8192, 8192),
+    "vp9": (frozenset({"yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le", "yuv420p12le"}), 8192, 8192),
+    "vp8": (frozenset({"yuv420p", "yuvj420p", "nv12"}), 4096, 4096),
+    "mpeg2video": (frozenset({"yuv420p", "yuvj420p", "nv12"}), 4080, 4080),
+    "vc1": (frozenset({"yuv420p", "yuvj420p", "nv12"}), 2048, 2048),
+})
+
+
+def detect_hdr_reason(video_stream):
+    transfer = (video_stream.get("color_transfer") or "").strip().lower()
+    if transfer in HDR_TRANSFERS:
+        return f"color_transfer={transfer}"
+    for side_data in video_stream.get("side_data_list") or ():
+        sd_type = (side_data.get("side_data_type") or "").lower()
+        if "dovi configuration record" in sd_type:
+            if side_data.get("dv_bl_signal_compatibility_id") != 2:
+                return "Dolby Vision"
+        if "mastering display metadata" in sd_type or "content light level metadata" in sd_type:
+            return sd_type
+    return None
+
+
+def supports_nvdec_vram(video_stream):
+    codec = (video_stream.get("codec_name") or "").strip().lower()
+    pix_fmt = (video_stream.get("pix_fmt") or "").strip().lower()
+    width = int(video_stream.get("width", 0) or 0)
+    height = int(video_stream.get("height", 0) or 0)
+    capability = NVDEC_CAPABILITIES.get(codec)
+    if capability is None:
+        return False
+    allowed_formats, max_w, max_h = capability
+    return (pix_fmt in allowed_formats
+            and 48 <= width <= max_w
+            and 48 <= height <= max_h)
+
 
 class HardwareBackend:
     def __init__(self, requested_encoder="auto"):
@@ -439,6 +592,11 @@ class HardwareBackend:
             self.encoder = requested_encoder
 
         self.disabled_reason = None
+        self.probed = False
+        self.probe_ok = False
+        self.vt_options = ["-c:v", "h264_videotoolbox", "-profile:v", "high", "-level", "4.1"]
+        self.vt_omit_vbv = True
+        self.ffmpeg_version = query_ffmpeg_version()
 
         result = run_command(["ffmpeg", "-hide_banner", "-encoders"])
         if result.returncode:
@@ -448,6 +606,18 @@ class HardwareBackend:
             self.disabled_reason = (
                 f"Encoder {self.encoder} is absent from this FFmpeg build."
             )
+            return
+
+        if self.encoder == "h264_nvenc":
+            filters_result = run_command(["ffmpeg", "-hide_banner", "-filters"])
+            if filters_result.returncode:
+                raise ProcessingError("Cannot query FFmpeg filters.")
+            for required_filter in ("scale_cuda", "hwupload_cuda"):
+                if not re.search(r"\b" + re.escape(required_filter) + r"\b", filters_result.stdout):
+                    self.disabled_reason = (
+                        f"Filter {required_filter} is absent from this FFmpeg build."
+                    )
+                    return
 
     def record_failure(self, result):
         permanent_errors = (
@@ -458,15 +628,16 @@ class HardwareBackend:
             "no nvenc capable devices found",
             "no cuda capable device is detected",
             "cuda_error_no_device",
+            "cuda_error_no_binary_for_gpu",
             "driver does not support the required nvenc api",
-            "videotoolbox",
-            "hardware acceleration",
+            "cannot create compression session",
         )
 
         if any(message in result.stderr.lower() for message in permanent_errors):
             self.disabled_reason = result.stderr.strip()
+            self.probe_ok = False
 
-    def probe(self, command):
+    def probe(self):
         if self.disabled_reason:
             print_colored(
                 f"Hardware unavailable: {self.disabled_reason}",
@@ -474,17 +645,80 @@ class HardwareBackend:
             )
             return False
 
-        probe = (
-            command[:command.index("-hls_time")]
-            + ["-frames:v", "1", "-f", "null", "-"]
-        )
+        if self.probed:
+            return self.probe_ok
 
-        result = run_command(probe, timeout=30)
+        if self.encoder == "h264_nvenc":
+            probe_cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=640x360:r=24:d=0.1",
+                "-vf", "format=nv12,hwupload_cuda=device=0,scale_cuda=320:180:interp_algo=lanczos:format=nv12",
+                "-frames:v", "1", "-c:v", "h264_nvenc", "-gpu", "0",
+                "-preset", "p4", "-rc", "vbr", "-multipass", "qres", "-spatial-aq", "1",
+                "-profile:v", "high", "-level", "4.1",
+                "-b:v", "1000000", "-maxrate", "1100000", "-bufsize", "2000000",
+                "-f", "null", "-",
+            ]
+            result = run_command(probe_cmd, timeout=30)
+            self.probed = True
+            self.probe_ok = result.returncode == 0 and not result.stderr.strip()
+        elif self.encoder == "h264_videotoolbox":
+            def vt_probe(options):
+                probe_cmd = (
+                    [
+                        "ffmpeg", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "color=c=black:s=640x360:r=24:d=0.1",
+                        "-vf", "format=nv12,sidedata=mode=delete,scale=320:180,format=nv12",
+                        "-frames:v", "1",
+                    ]
+                    + options
+                    + ["-b:v", "1000000", "-f", "null", "-"]
+                )
+                return run_command(probe_cmd, timeout=30, quiet=True)
 
-        if result.returncode or result.stderr.strip():
-            self.record_failure(result)
+            result = None
+            base_options = None
+            for candidate in (
+                ["-c:v", "h264_videotoolbox", "-profile:v", "high", "-level", "4.1"],
+                ["-c:v", "h264_videotoolbox", "-profile:v", "high"],
+            ):
+                result = vt_probe(candidate)
+                if result.returncode == 0 and not result.stderr.strip():
+                    base_options = candidate
+                    break
 
-        return result.returncode == 0 and not result.stderr.strip()
+            if base_options is not None:
+                options = list(base_options)
+                skipped = []
+                for flag in (["-prio_speed", "0"], ["-power_efficient", "0"], ["-spatial_aq", "1"]):
+                    flag_result = vt_probe(options + flag)
+                    if flag_result.returncode == 0 and not flag_result.stderr.strip():
+                        options += flag
+                    else:
+                        skipped.append(" ".join(flag))
+                if skipped:
+                    print_colored(
+                        f"VideoToolbox quality options unsupported here and skipped: {', '.join(skipped)}.",
+                        Fore.LIGHTYELLOW_EX
+                    )
+                self.vt_options = options
+                self.vt_omit_vbv = True
+                self.probe_ok = True
+            self.probed = True
+            if not self.probe_ok and result is not None and result.stderr.strip():
+                print_colored(result.stderr.rstrip(), Fore.LIGHTRED_EX)
+        else:
+            self.probed = True
+            self.probe_ok = True
+            return True
+
+        if not self.probe_ok:
+            self.disabled_reason = (
+                (result.stderr.strip() if result is not None else "")
+                or f"Hardware probe failed for {self.encoder}."
+            )
+
+        return self.probe_ok
 
 
 # converter
@@ -563,30 +797,57 @@ def normalize_webvtt(input_path, output_path):
         seconds, milliseconds = seconds.split(".")
         return f"{int(hours):02}:{int(minutes):02}:{int(seconds):02}.{int(milliseconds):03}"
 
-    with open(input_path, encoding="utf-8") as source:
-        lines = source.readlines()
-    with open(output_path, "w", encoding="utf-8") as output:
-        for line in lines:
-            match = VTT_TIMING.match(line)
-            if match:
-                output.write(f"{match['prefix']}{timestamp(match['start'])} --> {timestamp(match['end'])}"
-                             f"{match['settings']}{match['ending'] or ''}")
-            else:
-                output.write(line)
+    with open(input_path, encoding="utf-8-sig") as source:
+        content = source.read()
+    blocks = re.split(r"\r?\n(?:[ \t]*\r?\n)+", content.strip())
+    header_block = blocks[0].strip() if blocks and blocks[0].strip() else "WEBVTT"
+    meta_blocks = []
+    parsed_cues = []
 
-def build_video_command(
-    encoder,
-    input_path,
-    video_index,
-    bitrate,
-    scale,
-    rendition_dir,
-    output_path
-):
-    output_options = [
-        "-b:v", str(bitrate),
-        "-maxrate", str(int(bitrate * 1.1)),
-        "-bufsize", str(int(bitrate * 2)),
+    for order_idx, block in enumerate(blocks[1:]):
+        lines = block.splitlines()
+        if not lines:
+            continue
+        if re.match(r"NOTE(?:[ \t]|$)", lines[0]) or lines[0] in ("STYLE", "REGION"):
+            meta_blocks.append("\n".join(lines))
+            continue
+        timing_index = 0 if VTT_TIMING.fullmatch(lines[0]) else 1
+        match = VTT_TIMING.fullmatch(lines[timing_index]) if len(lines) > timing_index else None
+        if not match:
+            raise ProcessingError(f"Malformed WebVTT cue: {input_path}")
+        start_sec = vtt_seconds(match["start"])
+        end_sec = vtt_seconds(match["end"])
+        payload_lines = lines[timing_index + 1:]
+        while payload_lines and not payload_lines[-1].strip():
+            payload_lines.pop()
+        while payload_lines and not payload_lines[0].strip():
+            payload_lines.pop(0)
+        if not payload_lines or end_sec <= start_sec:
+            continue
+        cue_lines = []
+        if timing_index == 1:
+            cue_lines.append(lines[0])
+        cue_lines.append(
+            f"{match['prefix']}{timestamp(match['start'])} --> {timestamp(match['end'])}"
+            f"{match['settings']}"
+        )
+        cue_lines.extend(payload_lines)
+        parsed_cues.append((start_sec, order_idx, "\n".join(cue_lines)))
+
+    parsed_cues.sort(key=lambda item: (item[0], item[1]))
+    sections = [header_block] + meta_blocks + [cue_text for _, _, cue_text in parsed_cues]
+    with open(output_path, "w", encoding="utf-8") as output:
+        output.write("\n\n".join(sections) + "\n")
+
+def build_video_hls_options(rendition, omit_vbv=False):
+    bitrate = rendition["bitrate"]
+    rate_options = ["-b:v", str(bitrate)]
+    if not omit_vbv:
+        rate_options += [
+            "-maxrate", str(int(bitrate * 1.1)),
+            "-bufsize", str(int(bitrate * 2)),
+        ]
+    return rate_options + [
         "-g", "48",
         "-force_key_frames", "expr:gte(t,n_forced*2)",
         "-an", "-sn",
@@ -594,71 +855,219 @@ def build_video_command(
         "-hls_playlist_type", "vod",
         "-hls_flags", "independent_segments",
         "-hls_segment_type", "fmp4",
-        "-hls_segment_filename",
-        os.path.join(rendition_dir, "%04d.m4s"),
-        output_path,
+        "-hls_fmp4_init_filename", "init.mp4",
+        "-hls_segment_filename", os.path.join(rendition["dir"], "%04d.m4s"),
+        rendition["playlist"],
     ]
 
-    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
-    if encoder == "h264_videotoolbox":
-        command += ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "nv12"]
-        encoder_options = [
-            "-profile:v", "high",
-            "-vf", f"sidedata=mode=delete,scale={scale}",
+
+def build_video_command(mode, input_path, video_index, renditions, hardware=None):
+    nvenc_options = [
+        "-c:v", "h264_nvenc",
+        "-gpu", "0",
+        "-preset", "p4",
+        "-rc", "vbr",
+        "-multipass", "qres",
+        "-spatial-aq", "1",
+        "-profile:v", "high",
+        "-level", "4.1",
+    ]
+    vt_options = (
+        list(hardware.vt_options)
+        if hardware is not None
+        else ["-c:v", "h264_videotoolbox", "-profile:v", "high", "-level", "4.1",
+              "-prio_speed", "0", "-power_efficient", "0", "-spatial_aq", "1"]
+    )
+    omit_vbv = False
+    if mode == "nvenc_vram":
+        input_options = [
+            "-threads", "1",
+            "-hwaccel", "cuda",
+            "-hwaccel_device", "0",
+            "-hwaccel_output_format", "cuda",
+            "-extra_hw_frames", "6",
         ]
-    elif encoder == "h264_nvenc":
+        pre_split = ""
+        scale_filter = lambda sc: f"scale_cuda={sc}:interp_algo=lanczos:format=nv12"
+        encoder_options = nvenc_options
+    elif mode == "nvenc_hybrid":
+        input_options = []
+        pre_split = "format=nv12,hwupload_cuda=device=0"
+        scale_filter = lambda sc: f"scale_cuda={sc}:interp_algo=lanczos:format=nv12"
+        encoder_options = nvenc_options
+    elif mode == "videotoolbox_hw":
+        input_options = ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "nv12"]
+        pre_split = "sidedata=mode=delete"
+        scale_filter = lambda sc: f"scale={sc},format=nv12"
+        encoder_options = vt_options
+        omit_vbv = True
+    elif mode == "videotoolbox_sw":
+        input_options = []
+        pre_split = "sidedata=mode=delete"
+        scale_filter = lambda sc: f"scale={sc},format=nv12"
+        encoder_options = vt_options
+        omit_vbv = True
+    elif mode == "libx264":
+        input_options = []
+        pre_split = ""
+        scale_filter = lambda sc: f"scale={sc},format=yuv420p"
         encoder_options = [
-            "-gpu", "0",
-            "-profile:v", "main",
-            "-level", "4.1",
-            "-vf", f"scale={scale}",
-        ]
-    elif encoder == "libx264":
-        encoder_options = [
+            "-c:v", "libx264",
             "-preset", "slow",
-            "-profile:v", "main",
+            "-profile:v", "high",
             "-level", "4.1",
-            "-vf", f"scale={scale}",
             "-keyint_min", "48",
             "-sc_threshold", "0",
         ]
     else:
+        raise ProcessingError(f"Unsupported video pipeline mode: {mode}")
+
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"] + input_options + ["-i", input_path]
+
+    if len(renditions) == 1:
+        rendition = renditions[0]
+        scaled = scale_filter(rendition["scale"])
+        vf = f"{pre_split},{scaled}" if pre_split else scaled
+        command += ["-map", f"0:{video_index}", "-vf", vf] + encoder_options + build_video_hls_options(rendition, omit_vbv)
+        return command
+
+    count = len(renditions)
+    split_pads = "".join(f"[s{i}]" for i in range(count))
+    head = (
+        f"[0:{video_index}]{pre_split},split={count}{split_pads}"
+        if pre_split
+        else f"[0:{video_index}]split={count}{split_pads}"
+    )
+    branches = [f"[s{i}]{scale_filter(r['scale'])}[v{i}]" for i, r in enumerate(renditions)]
+    command += ["-filter_complex", ";".join([head] + branches)]
+
+    for i, rendition in enumerate(renditions):
+        command += ["-map", f"[v{i}]"] + encoder_options + build_video_hls_options(rendition, omit_vbv)
+
+    return command
+
+
+def build_audio_output_args(job):
+    return [
+        "-map", f"0:{job['stream']['index']}", "-vn", "-sn",
+        "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+        "-avoid_negative_ts", "make_zero", "-flush_packets", "1", "-fflags", "+genpts",
+        "-hls_time", "2", "-hls_playlist_type", "vod", "-hls_flags", "split_by_time",
+        "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+        "-hls_segment_filename", os.path.join(job["folder"], "%04d.m4s"), job["playlist_path"],
+    ]
+
+
+def build_subtitle_output_args(job):
+    return [
+        "-map", f"0:{job['stream']['index']}", "-vn", "-an",
+        "-c:s", "webvtt", "-f", "webvtt", job["temp_vtt_path"],
+    ]
+
+
+def restore_folder_snapshot(folder, initial_snapshot):
+    if not os.path.isdir(folder):
+        return
+    for entry in os.scandir(folder):
+        if not entry.is_file():
+            continue
+        abs_path = os.path.abspath(entry.path)
+        if abs_path not in initial_snapshot:
+            try:
+                os.remove(abs_path)
+            except OSError:
+                pass
+
+
+def select_video_modes(video_stream, hardware):
+    encoder = hardware.encoder
+    if encoder == "libx264":
+        return [("libx264", MODE_ENCODER_NAMES["libx264"])]
+
+    if not hardware.probe():
+        if hardware.forced:
+            raise ProcessingError(f"Requested encoder {encoder} is unavailable.")
+        print_colored(
+            f"{encoder} unavailable. Falling back to libx264...",
+            Fore.LIGHTYELLOW_EX
+        )
+        return [("libx264", MODE_ENCODER_NAMES["libx264"])]
+
+    modes = []
+    if encoder == "h264_nvenc":
+        if supports_nvdec_vram(video_stream):
+            modes.append(("nvenc_vram", MODE_ENCODER_NAMES["nvenc_vram"]))
+            modes.append(("nvenc_hybrid", MODE_ENCODER_NAMES["nvenc_hybrid"]))
+        else:
+            codec = video_stream.get("codec_name", "unknown")
+            pix_fmt = video_stream.get("pix_fmt", "unknown")
+            print_colored(
+                f"Source {codec}/{pix_fmt} is not supported by NVDEC; switching to {MODE_ENCODER_NAMES['nvenc_hybrid']}...",
+                Fore.LIGHTYELLOW_EX
+            )
+            modes.append(("nvenc_hybrid", MODE_ENCODER_NAMES["nvenc_hybrid"]))
+    elif encoder == "h264_videotoolbox":
+        modes.append(("videotoolbox_hw", MODE_ENCODER_NAMES["videotoolbox_hw"]))
+        modes.append(("videotoolbox_sw", MODE_ENCODER_NAMES["videotoolbox_sw"]))
+    else:
         raise ProcessingError(f"Unsupported video encoder: {encoder}")
 
-    return (command + ["-i", input_path, "-map", f"0:{video_index}", "-c:v", encoder]
-            + encoder_options + output_options)
+    if not hardware.forced:
+        modes.append(("libx264", MODE_ENCODER_NAMES["libx264"]))
+
+    return modes
+
 
 def process_file(mkv_file, hardware):
     input_path = os.path.abspath(mkv_file)
     output_dir = os.path.splitext(input_path)[0]
     print_colored(f"Source file usage: {mkv_file}...", Fore.LIGHTYELLOW_EX)
 
-    if not os.path.exists(output_dir):
-        os.mkdir(output_dir)
     streams_info = probe_source(input_path)
     video_stream = next((stream for stream in streams_info.get("streams", [])
                          if stream.get("codec_type") == "video"
                          and not stream.get("disposition", {}).get("attached_pic")), None)
     if video_stream is None:
         raise ProcessingError("No main video stream found.")
+
+    audio_streams = []
+    subtitle_streams = []
+    for stream in streams_info.get("streams", []):
+        if stream.get("codec_type") == "audio":
+            audio_streams.append(stream)
+        elif stream.get("codec_type") == "subtitle":
+            subtitle_streams.append(stream)
+
+    early_reject = False
+    hdr_reason = detect_hdr_reason(video_stream)
+    if hdr_reason:
+        early_reject = True
+        print_colored(
+            f"Unsupported HDR video stream ({hdr_reason}); source will be retained. "
+            "No tone mapping is performed.",
+            Fore.LIGHTRED_EX
+        )
+
+    for stream in subtitle_streams:
+        subtitle_codec = stream.get("codec_name", "unknown")
+        if subtitle_codec in BITMAP_CODECS:
+            early_reject = True
+            print_colored(
+                f"Unsupported subtitle codec {subtitle_codec} (stream {stream['index']}); "
+                "source will be retained. No OCR is performed.",
+                Fore.LIGHTRED_EX
+            )
+
+    if early_reject:
+        print_colored(
+            "Conversion incomplete; master.m3u8 was not updated and the source is retained.",
+            Fore.LIGHTRED_EX
+        )
+        return False
+
     video_index = video_stream["index"]
     src_w = int(video_stream.get("width", 0) or 0)
     src_h = int(video_stream.get("height", 0) or 0)
-    wanted_indexes = {stream["index"] for stream in streams_info.get("streams", [])
-                      if stream.get("codec_type") in ("audio", "subtitle")}
-    wanted_indexes.add(video_index)
-    source_times = probe_timeline(input_path, wanted_indexes=wanted_indexes)
-    if video_index not in source_times:
-        raise ProcessingError("The selected video stream has no timed packets.")
-    origin = streams_info.get("format", {}).get("start_time")
-    source_origin = Decimal(origin) if origin not in (None, "N/A") else min(
-        info["start"] for info in source_times.values())
-    if not source_origin.is_finite():
-        raise ProcessingError("Invalid source start time.")
-    file_ok = True
-    available_renditions = []
-    presentation_duration = Decimal(0)
-    reference_rendition = None
 
     if src_w > 0 and src_h > 0:
         resolutions = []
@@ -674,116 +1083,129 @@ def process_file(mkv_file, hardware):
             bitrate = (base_bitrate * target_w * target_h + base_pixels // 2) // base_pixels
             resolutions.append((res_label, f"{target_w}:{target_h}", bitrate))
     else:
-        resolutions = STANDARD_RESOLUTIONS
+        resolutions = list(STANDARD_RESOLUTIONS)
 
+    target_renditions = []
     for res_label, scale, bitrate in resolutions:
         w_target, h_target = map(int, scale.split(":"))
         if src_w and src_h and (w_target > src_w or h_target > src_h):
             print_colored(f"Skipping {res_label}: resolution higher than source.", Fore.LIGHTYELLOW_EX)
             continue
-
         rendition_dir = os.path.join(output_dir, res_label)
-        os.makedirs(rendition_dir, exist_ok=True)
-        output_path = os.path.join(rendition_dir, f"{res_label}.m3u8")
-        
-        encoder = hardware.encoder
+        target_renditions.append({
+            "label": res_label,
+            "width": w_target,
+            "height": h_target,
+            "scale": scale,
+            "bitrate": bitrate,
+            "dir": rendition_dir,
+            "playlist": os.path.join(rendition_dir, f"{res_label}.m3u8"),
+        })
 
-        using_hardware = encoder in {
-            "h264_nvenc",
-            "h264_videotoolbox"
-        }
+    if not target_renditions:
+        print_colored(
+            "No target renditions match source dimensions; master.m3u8 was not updated and the source is retained.",
+            Fore.LIGHTRED_EX
+        )
+        return False
+
+    wanted_indexes = {stream["index"] for stream in audio_streams + subtitle_streams}
+    wanted_indexes.add(video_index)
+    source_times = probe_timeline(input_path, wanted_indexes=wanted_indexes)
+    if video_index not in source_times:
+        raise ProcessingError("The selected video stream has no timed packets.")
+    origin = streams_info.get("format", {}).get("start_time")
+    source_origin = Decimal(origin) if origin not in (None, "N/A") else min(
+        info["start"] for info in source_times.values())
+    if not source_origin.is_finite():
+        raise ProcessingError("Invalid source start time.")
+
+    os.makedirs(output_dir, exist_ok=True)
+    for rendition in target_renditions:
+        os.makedirs(rendition["dir"], exist_ok=True)
+
+    file_ok = True
+    available_renditions = []
+    presentation_duration = Decimal(0)
+    reference_rendition = None
+
+    initial_video_snapshots = {
+        r["label"]: output_snapshot(r["dir"]) for r in target_renditions
+    }
+    candidate_modes = select_video_modes(video_stream, hardware)
+    video_snapshots = dict(initial_video_snapshots)
+    used_mode_label = None
+    video_encoded = False
+
+    for attempt_idx, (mode, mode_label) in enumerate(candidate_modes):
+        if attempt_idx > 0:
+            for r in target_renditions:
+                restore_folder_snapshot(r["dir"], initial_video_snapshots[r["label"]])
+            video_snapshots = {
+                r["label"]: output_snapshot(r["dir"]) for r in target_renditions
+            }
 
         ffmpeg_command = build_video_command(
-            encoder,
+            mode,
             input_path,
             video_index,
-            bitrate,
-            scale,
-            rendition_dir,
-            output_path
+            target_renditions,
+            hardware
         )
-
-        before = output_snapshot(rendition_dir)
-
-        if using_hardware:
-            if not hardware.probe(ffmpeg_command):
-                if hardware.forced:
-                    raise ProcessingError(
-                        f"Requested encoder {encoder} is unavailable."
-                    )
-
-                print_colored(
-                    f"{encoder} unavailable. Falling back to libx264...",
-                    Fore.LIGHTYELLOW_EX
-                )
-                encoder = "libx264"
-                ffmpeg_command = build_video_command(
-                    encoder,
-                    input_path,
-                    video_index,
-                    bitrate,
-                    scale,
-                    rendition_dir,
-                    output_path
-                )
-                before = output_snapshot(rendition_dir)
-
         result = run_command(ffmpeg_command)
 
-        if result.returncode or result.stderr.strip():
-            if using_hardware and not hardware.forced:
+        if result.returncode == 0 and not result.stderr.strip():
+            used_mode_label = mode_label
+            video_encoded = True
+            break
+
+        if mode != "libx264":
+            hardware.record_failure(result)
+
+        if attempt_idx + 1 < len(candidate_modes):
+            next_label = candidate_modes[attempt_idx + 1][1]
+            if next_label != mode_label:
                 print_colored(
-                    f"{hardware.encoder} failed. Falling back to libx264...",
+                    f"{mode_label} failed. Falling back to {next_label}...",
                     Fore.LIGHTYELLOW_EX
                 )
 
-                encoder = "libx264"
-                ffmpeg_command = build_video_command(
-                    encoder,
-                    input_path,
-                    video_index,
-                    bitrate,
-                    scale,
-                    rendition_dir,
-                    output_path
-                )
-                before = output_snapshot(rendition_dir)
-                result = run_command(ffmpeg_command)
-
-        if result.returncode or result.stderr.strip():
-            file_ok = False
-            print_colored(
-                f"Video encoding failed ({res_label}); source will be retained.",
-                Fore.LIGHTRED_EX
-            )
-            continue
-
-        success_log_msg = (
-            f"Video: {encoder} encoding successfully ({res_label})."
+    if not video_encoded:
+        file_ok = False
+        labels_str = ", ".join(r["label"] for r in target_renditions)
+        print_colored(
+            f"Video encoding failed ({labels_str}); source will be retained.",
+            Fore.LIGHTRED_EX
         )
-        try:
-            validated = validate_hls(output_path, before, source_times[video_index], source_origin, "video")
-            validate_rendition_alignment(validated, reference_rendition)
-            if not correct_hls_version(output_path, 6):
-                raise ProcessingError(f"Cannot set the existing .hls version: {output_path}")
-        except (ProcessingError, OSError, ValueError, ArithmeticError) as exc:
-            file_ok = False
-            print_colored(f"Video validation failed ({res_label}): {exc}", Fore.LIGHTRED_EX)
-            continue
-        if reference_rendition is None:
-            reference_rendition = validated
-        available_renditions.append((res_label, w_target, h_target, bitrate, validated["frame_rate"]))
-        presentation_duration = max(presentation_duration, validated["duration"])
-        print_colored(success_log_msg, Fore.LIGHTBLUE_EX)
-
-    audio_streams = []
-    subtitle_streams = []
-
-    for stream in streams_info.get("streams", []):
-        if stream.get("codec_type") == "audio":
-            audio_streams.append(stream)
-        elif stream.get("codec_type") == "subtitle":
-            subtitle_streams.append(stream)
+    else:
+        for rendition in target_renditions:
+            res_label = rendition["label"]
+            output_path = rendition["playlist"]
+            before = video_snapshots[res_label]
+            try:
+                validated = validate_hls(output_path, before, source_times[video_index], source_origin, "video")
+                validate_rendition_alignment(validated, reference_rendition)
+                if not correct_hls_version(output_path, 6):
+                    raise ProcessingError(f"Cannot set the existing .hls version: {output_path}")
+            except (ProcessingError, OSError, ValueError, ArithmeticError) as exc:
+                file_ok = False
+                print_colored(f"Video validation failed ({res_label}): {exc}", Fore.LIGHTRED_EX)
+                continue
+            if reference_rendition is None:
+                reference_rendition = validated
+            available_renditions.append((
+                res_label,
+                rendition["width"],
+                rendition["height"],
+                validated["peak_bitrate"],
+                validated["avg_bitrate"],
+                validated["frame_rate"],
+            ))
+            presentation_duration = max(presentation_duration, validated["duration"])
+            print_colored(
+                f"Video: {used_mode_label} encoding successfully ({res_label}).",
+                Fore.LIGHTBLUE_EX
+            )
 
     audio_streams.sort(key=lambda s: (get_lang_priority(s), get_audio_rank(s)))
     subtitle_streams.sort(key=lambda s: (get_lang_priority(s), get_subtitle_rank(s)))
@@ -791,56 +1213,30 @@ def process_file(mkv_file, hardware):
     audio_tracks_processed = []
     subtitle_tracks_processed = []
 
+    audio_jobs = []
     for internal_idx, stream in enumerate(audio_streams, start=1):
         lang, final_name = get_track_identity(stream, internal_idx)
-        
         path_lang = language_path_tag(lang)
         folder_name = f"audio_{path_lang}_{internal_idx}"
         folder = os.path.join(output_dir, folder_name)
         playlist_name = f"audio_{path_lang}_{internal_idx}.m3u8"
         playlist_path = os.path.join(folder, playlist_name)
-        
         os.makedirs(folder, exist_ok=True)
-        audio_cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", input_path,
-            "-map", f"0:{stream['index']}", "-map", "-0:v:m:attached_pic",
-            "-c:a", "aac", "-b:a", "192k", "-ac", "2",
-            "-avoid_negative_ts", "make_zero", "-flush_packets", "1", "-fflags", "+genpts",
-            "-hls_time", "2", "-hls_playlist_type", "vod", "-hls_flags", "split_by_time",
-            "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
-            "-hls_segment_filename", os.path.join(folder, "%04d.m4s"), playlist_path,
-        ]
-        before = output_snapshot(folder)
-        result = run_command(audio_cmd)
-        try:
-            if result.returncode or result.stderr.strip():
-                raise ProcessingError("Audio encoder failed.")
-            expected = source_times.get(stream["index"])
-            if not expected:
-                raise ProcessingError("The source audio stream has no timed packets.")
-            validated = validate_hls(playlist_path, before, expected, source_origin, "audio")
-            if not correct_hls_version(playlist_path, 6):
-                raise ProcessingError(f"Cannot set the existing .hls version: {playlist_path}")
-        except (ProcessingError, OSError, ValueError, ArithmeticError) as exc:
-            file_ok = False
-            print_colored(f"Audio validation failed ({final_name}): {exc}", Fore.LIGHTRED_EX)
-            continue
-        presentation_duration = max(presentation_duration, validated["duration"])
-
-        audio_tracks_processed.append({
+        audio_jobs.append({
+            "stream": stream,
             "lang": lang,
-            "name": final_name,
-            "playlist_uri": f"{folder_name}/{playlist_name}"
+            "final_name": final_name,
+            "folder_name": folder_name,
+            "folder": folder,
+            "playlist_name": playlist_name,
+            "playlist_path": playlist_path,
+            "before": output_snapshot(folder),
+            "ok": False,
         })
-        print_colored(f"Audio: {final_name} processed successfully.", Fore.LIGHTGREEN_EX)
 
+    subtitle_jobs = []
     for internal_idx, stream in enumerate(subtitle_streams, start=1):
         subtitle_codec = stream.get("codec_name", "unknown")
-        if subtitle_codec in BITMAP_CODECS:
-            file_ok = False
-            print_colored(f"Unsupported subtitle codec {subtitle_codec} (stream {stream['index']}); "
-                          "source will be retained. No OCR is performed.", Fore.LIGHTRED_EX)
-            continue
         if subtitle_codec not in TEXT_CODECS:
             print_colored(f"Subtitle codec {subtitle_codec} is not classified; the existing "
                           "WebVTT conversion will be attempted and validated.", Fore.LIGHTYELLOW_EX)
@@ -848,36 +1244,128 @@ def process_file(mkv_file, hardware):
             print_colored(f"Subtitle stream {stream['index']}: conversion to WebVTT may lose "
                           "format-specific styling/effects.", Fore.LIGHTYELLOW_EX)
         lang, final_name = get_track_identity(stream, internal_idx)
-        
         path_lang = language_path_tag(lang)
         folder_name = f"subtitles_{path_lang}_{internal_idx}"
         folder = os.path.join(output_dir, folder_name)
         os.makedirs(folder, exist_ok=True)
-        
         vtt_filename = f"subtitles_{path_lang}_{internal_idx}.vtt"
         vtt_path = os.path.join(folder, vtt_filename)
         playlist_name = f"subtitles_{path_lang}_{internal_idx}.m3u8"
         playlist_path = os.path.join(folder, playlist_name)
-
         temp_vtt_path = os.path.join(folder, f"temp_{path_lang}_{internal_idx}.vtt")
-        
-        subtitle_cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", input_path,
-            "-map", f"0:{stream['index']}", "-map", "-0:v:m:attached_pic",
-            "-f", "webvtt", temp_vtt_path,
-        ]
-        before = output_snapshot(folder)
-        result = run_command(subtitle_cmd)
+        subtitle_jobs.append({
+            "stream": stream,
+            "lang": lang,
+            "final_name": final_name,
+            "folder_name": folder_name,
+            "folder": folder,
+            "vtt_filename": vtt_filename,
+            "vtt_path": vtt_path,
+            "playlist_name": playlist_name,
+            "playlist_path": playlist_path,
+            "temp_vtt_path": temp_vtt_path,
+            "before": output_snapshot(folder),
+            "ok": False,
+        })
+
+    if audio_jobs or subtitle_jobs:
+        combined_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", input_path]
+        for job in audio_jobs:
+            combined_cmd += build_audio_output_args(job)
+        for job in subtitle_jobs:
+            combined_cmd += build_subtitle_output_args(job)
+
+        combined_result = run_command(combined_cmd)
+        if combined_result.returncode == 0 and not combined_result.stderr.strip():
+            for job in audio_jobs:
+                job["ok"] = True
+            for job in subtitle_jobs:
+                job["ok"] = True
+        elif len(audio_jobs) + len(subtitle_jobs) == 1:
+            if audio_jobs:
+                file_ok = False
+                print_colored(f"Audio validation failed ({audio_jobs[0]['final_name']}): Audio encoder failed.", Fore.LIGHTRED_EX)
+            else:
+                file_ok = False
+                print_colored(f"Subtitle validation failed (stream {subtitle_jobs[0]['stream']['index']}): Subtitle conversion failed.", Fore.LIGHTRED_EX)
+        else:
+            print_colored(
+                "Combined audio/subtitle extraction encountered an error; retrying tracks individually to isolate the failure...",
+                Fore.LIGHTYELLOW_EX
+            )
+            for job in audio_jobs:
+                restore_folder_snapshot(job["folder"], job["before"])
+                job["before"] = output_snapshot(job["folder"])
+                single_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", input_path] + build_audio_output_args(job)
+                res = run_command(single_cmd)
+                if res.returncode == 0 and not res.stderr.strip():
+                    job["ok"] = True
+                else:
+                    file_ok = False
+                    print_colored(f"Audio validation failed ({job['final_name']}): Audio encoder failed.", Fore.LIGHTRED_EX)
+            for job in subtitle_jobs:
+                restore_folder_snapshot(job["folder"], job["before"])
+                job["before"] = output_snapshot(job["folder"])
+                single_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", input_path] + build_subtitle_output_args(job)
+                res = run_command(single_cmd)
+                if res.returncode == 0 and not res.stderr.strip():
+                    job["ok"] = True
+                else:
+                    file_ok = False
+                    print_colored(f"Subtitle validation failed (stream {job['stream']['index']}): Subtitle conversion failed.", Fore.LIGHTRED_EX)
+
+    for job in audio_jobs:
+        if not job["ok"]:
+            continue
+        stream = job["stream"]
+        final_name = job["final_name"]
+        playlist_path = job["playlist_path"]
         try:
-            if result.returncode or result.stderr.strip():
-                raise ProcessingError("Subtitle conversion failed.")
-            require_current_file(temp_vtt_path, before)
+            expected = source_times.get(stream["index"])
+            if not expected:
+                raise ProcessingError("The source audio stream has no timed packets.")
+            validated = validate_hls(playlist_path, job["before"], expected, source_origin, "audio")
+            if not correct_hls_version(playlist_path, 6):
+                raise ProcessingError(f"Cannot set the existing .hls version: {playlist_path}")
+        except (ProcessingError, OSError, ValueError, ArithmeticError) as exc:
+            file_ok = False
+            print_colored(f"Audio validation failed ({final_name}): {exc}", Fore.LIGHTRED_EX)
+            continue
+        presentation_duration = max(presentation_duration, validated["duration"])
+        audio_tracks_processed.append({
+            "lang": job["lang"],
+            "name": final_name,
+            "playlist_uri": f"{job['folder_name']}/{job['playlist_name']}",
+            "peak_bitrate": validated["peak_bitrate"],
+            "avg_bitrate": validated["avg_bitrate"],
+        })
+        print_colored(f"Audio: {final_name} processed successfully.", Fore.LIGHTGREEN_EX)
+
+    for job in subtitle_jobs:
+        if not job["ok"]:
+            if os.path.exists(job["temp_vtt_path"]):
+                try:
+                    os.remove(job["temp_vtt_path"])
+                except OSError:
+                    pass
+            continue
+        stream = job["stream"]
+        final_name = job["final_name"]
+        temp_vtt_path = job["temp_vtt_path"]
+        vtt_path = job["vtt_path"]
+        playlist_path = job["playlist_path"]
+        try:
+            require_current_file(temp_vtt_path, job["before"])
             if presentation_duration <= 0:
                 raise ProcessingError("No validated presentation duration is available.")
             expected = source_times.get(stream["index"])
-            validate_vtt(temp_vtt_path, expected, source_origin, presentation_duration)
+            visible_expected = validate_vtt(
+                temp_vtt_path, expected, source_origin, presentation_duration, allow_empty_cues=True
+            )
             normalize_webvtt(temp_vtt_path, vtt_path)
-            validate_vtt(vtt_path, expected, source_origin, presentation_duration)
+            validate_vtt(
+                vtt_path, visible_expected, source_origin, presentation_duration, allow_empty_cues=False
+            )
             os.remove(temp_vtt_path)
 
             with open(playlist_path, "w", encoding="utf-8") as m3u:
@@ -886,24 +1374,31 @@ def process_file(mkv_file, hardware):
                 m3u.write(f"#EXT-X-TARGETDURATION:{presentation_duration.to_integral_value(rounding=ROUND_CEILING)}\n")
                 m3u.write("#EXT-X-MEDIA-SEQUENCE:0\n")
                 m3u.write(f"#EXTINF:{presentation_duration:f},\n")
-                m3u.write(f"{vtt_filename}\n")
+                m3u.write(f"{job['vtt_filename']}\n")
                 m3u.write("#EXT-X-ENDLIST\n")
 
             subtitle_tracks_processed.append({
-                "lang": lang,
+                "lang": job["lang"],
                 "name": final_name,
-                "playlist_uri": f"{folder_name}/{playlist_name}"
+                "playlist_uri": f"{job['folder_name']}/{job['playlist_name']}"
             })
             print_colored(f"Subtitles: {final_name} processed successfully.", Fore.LIGHTYELLOW_EX)
         except (ProcessingError, OSError, ValueError, ArithmeticError) as exc:
             file_ok = False
+            if os.path.exists(temp_vtt_path):
+                try:
+                    os.remove(temp_vtt_path)
+                except OSError:
+                    pass
             print_colored(f"Subtitle validation failed (stream {stream['index']}): {exc}", Fore.LIGHTRED_EX)
 
     if not file_ok or not available_renditions:
         print_colored("Conversion incomplete; master.m3u8 was not updated and the source is retained.", Fore.LIGHTRED_EX)
         return False
     write_master_playlist(output_dir, available_renditions,
-                          audio_tracks_processed, subtitle_tracks_processed)
+                          audio_tracks_processed, subtitle_tracks_processed,
+                          encoder_name=used_mode_label or hardware.encoder,
+                          ffmpeg_version=hardware.ffmpeg_version)
 
     print_colored("Master: created successfully.", Fore.LIGHTGREEN_EX)
 
@@ -934,17 +1429,30 @@ def prepare_hls_tracks(tracks):
 
 
 def write_master_playlist(output_dir, available_renditions,
-                          audio_tracks_processed, subtitle_tracks_processed):
+                          audio_tracks_processed, subtitle_tracks_processed,
+                          encoder_name="unknown", ffmpeg_version="unknown"):
     prepare_hls_tracks(audio_tracks_processed)
     prepare_hls_tracks(subtitle_tracks_processed)
 
+    max_audio_peak = max((t["peak_bitrate"] for t in audio_tracks_processed), default=0)
+    max_audio_avg = max((t["avg_bitrate"] for t in audio_tracks_processed), default=0)
+
+    stamp = (
+        f"# Segmint v{hls_attribute(VERSION)} | "
+        f"encoder={hls_attribute(encoder_name)} | "
+        f"ffmpeg={hls_attribute(ffmpeg_version)} | "
+        f"os={hls_attribute(get_system_name())}"
+    )
+
     with atomic_text_writer(os.path.join(output_dir, "master.m3u8")) as master:
-        master.write("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n\n")
+        master.write(f"#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n{stamp}\n\n")
         master.write("# Video streams\n")
 
-        for res_label, w, h, bitrate, frame_rate in available_renditions:
+        for res_label, w, h, peak_bitrate, avg_bitrate, frame_rate in available_renditions:
+            total_peak = peak_bitrate + max_audio_peak
+            total_avg = avg_bitrate + max_audio_avg
             master.write(
-                f"#EXT-X-STREAM-INF:BANDWIDTH={bitrate},AVERAGE-BANDWIDTH={int(bitrate*0.9)},"
+                f"#EXT-X-STREAM-INF:BANDWIDTH={total_peak},AVERAGE-BANDWIDTH={total_avg},"
                 f"RESOLUTION={w}x{h}"
                 f"{',FRAME-RATE=' + frame_rate if frame_rate else ''}"
                 f"{',AUDIO=\"audio\"' if audio_tracks_processed else ''}"
@@ -1012,6 +1520,7 @@ def main():
             if entry.name.lower().endswith(".mkv")
             and entry.is_file(follow_symlinks=False)
         ]
+    mkv_files.sort(key=natural_sort_key)
 
     if not mkv_files:
         print_colored(

@@ -12,11 +12,11 @@
 
 ### Основні можливості:
 
-- 🎥 Створення до чотирьох варіантів якості **1080p, 720p, 480p, 360p** зі збереженням пропорцій, округленням розмірів до парних чисел і без збільшення роздільності джерела. Базові бітрейти у `STANDARD_RESOLUTIONS` — **3,5 / 1,75 / 0,7 / 0,35 Мбіт/с**; цільовий бітрейт перераховується пропорційно кількості пікселів кожного варіанта.  
+- 🎥 Створення до чотирьох варіантів якості **1080p, 720p, 480p, 360p** зі збереженням пропорцій, округленням розмірів до парних чисел і без збільшення роздільності джерела. Базові бітрейти у `STANDARD_RESOLUTIONS` — **3,5 / 1,75 / 0,7 / 0,35 Мбіт/с**; цільовий бітрейт перераховується пропорційно кількості пікселів кожного варіанта. HDR-відео не підтримується.  
 - 🔊 Перекодування всіх наявних **аудіодоріжок** у **AAC, 192 кбіт/с, стерео** із сортуванням за мовою та типом доріжки; перелік мов не обмежений.  
 - 💬 Конвертація наявних текстових **субтитрів у WebVTT** із перевіркою часових міток і форматом `HH:MM:SS.mmm`. Графічні субтитри не підтримуються, OCR не виконується; стилі ASS/SSA можуть втрачатися.  
-- 🧩 Генерація **`master.m3u8`** із кількома мовами та варіантами якості лише після успішної обробки й валідації: перевіряються файли, тривалість, часові мітки та вибіркове декодування сегментів.  
-- ⚙️ Послідовна обробка відеоваріантів, потім аудіодоріжок і субтитрів. Відео H.264 через **NVIDIA NVENC**, **Apple VideoToolbox** або **CPU/libx264 slow**; HLS версії **6** для відео, аудіо та master, версії **3** для субтитрів. Цільова тривалість відео- й аудіосегментів — **2 с**.  
+- 🧩 Генерація **`master.m3u8`** із кількома мовами, варіантами якості, фактичними бітрейтами потоків і службовою міткою збірки лише після успішної обробки й валідації: перевіряються файли, тривалість, часові мітки та вибіркове декодування сегментів.  
+- ⚙️ Однопрохідна обробка всіх відеоваріантів, потім аудіодоріжок і субтитрів. Відео H.264 через **NVIDIA NVENC**, **Apple VideoToolbox** або **CPU/libx264 slow**; HLS версії **6** для відео, аудіо та master, версії **3** для субтитрів. Цільова тривалість відео- й аудіосегментів — **2 с**.  
 - 🧹 Автоматичне видалення вихідних `.mkv`-файлів лише після успішної обробки та створення master; у разі помилки джерело зберігається.
 
 ### Використання:
@@ -39,11 +39,11 @@
 
 ### Основные возможности:
 
-- 🎥 Создание до четырёх вариантов качества **1080p, 720p, 480p, 360p** с сохранением пропорций, округлением размеров до чётных чисел и без увеличения разрешения источника. Базовые битрейты в `STANDARD_RESOLUTIONS` — **3,5 / 1,75 / 0,7 / 0,35 Мбит/с**; целевой битрейт пересчитывается пропорционально количеству пикселей каждого варианта.  
+- 🎥 Создание до четырёх вариантов качества **1080p, 720p, 480p, 360p** с сохранением пропорций, округлением размеров до чётных чисел и без увеличения разрешения источника. Базовые битрейты в `STANDARD_RESOLUTIONS` — **3,5 / 1,75 / 0,7 / 0,35 Мбит/с**; целевой битрейт пересчитывается пропорционально количеству пикселей каждого варианта. HDR-видео не поддерживается.  
 - 🔊 Перекодирование всех имеющихся **аудиодорожек** в **AAC, 192 кбит/с, стерео** с сортировкой по языку и типу дорожки; список языков не ограничен.  
 - 💬 Конвертация имеющихся текстовых **субтитров в WebVTT** с проверкой временных меток и форматом `HH:MM:SS.mmm`. Графические субтитры не поддерживаются, OCR не выполняется; стили ASS/SSA могут теряться.  
-- 🧩 Генерация **`master.m3u8`** с несколькими языками и вариантами качества только после успешной обработки и валидации: проверяются файлы, длительность, временные метки и выборочное декодирование сегментов.  
-- ⚙️ Последовательная обработка видеовариантов, затем аудиодорожек и субтитров. Видео H.264 через **NVIDIA NVENC**, **Apple VideoToolbox** или **CPU/libx264 slow**; HLS версии **6** для видео, аудио и master, версии **3** для субтитров. Целевая длительность видео- и аудиосегментов — **2 с**.  
+- 🧩 Генерация **`master.m3u8`** с несколькими языками, вариантами качества, фактическими битрейтами потоков и служебной меткой сборки только после успешной обработки и валидации: проверяются файлы, длительность, временные метки и выборочное декодирование сегментов.  
+- ⚙️ Однопроходная обработка всех видеовариантов, затем аудиодорожек и субтитров. Видео H.264 через **NVIDIA NVENC**, **Apple VideoToolbox** или **CPU/libx264 slow**; HLS версии **6** для видео, аудио и master, версии **3** для субтитров. Целевая длительность видео- и аудиосегментов — **2 с**.  
 - 🧹 Автоматическое удаление исходных `.mkv`-файлов только после успешной обработки и создания master; при ошибке источник сохраняется.
 
 ### Использование:
@@ -66,11 +66,11 @@ supporting multiple resolutions, audio tracks, and subtitles.
 
 ### Key features:
 
-- 🎥 Generates up to four quality variants: **1080p, 720p, 480p, 360p**, preserving aspect ratio with even-dimension rounding and no upscaling. Base bitrates in `STANDARD_RESOLUTIONS` are **3.5 / 1.75 / 0.7 / 0.35 Mbps**; each variant's target bitrate is adjusted proportionally to its pixel count.  
+- 🎥 Generates up to four quality variants: **1080p, 720p, 480p, 360p**, preserving aspect ratio with even-dimension rounding and no upscaling. Base bitrates in `STANDARD_RESOLUTIONS` are **3.5 / 1.75 / 0.7 / 0.35 Mbps**; each variant's target bitrate is adjusted proportionally to its pixel count. HDR video is unsupported.  
 - 🔊 Transcodes all available **audio tracks** to **AAC, 192 kbps, stereo**, sorted by language and track type; languages are not restricted to a fixed list.  
 - 💬 Converts existing text **subtitles to WebVTT**, validating timestamps and normalizing them to `HH:MM:SS.mmm`. Bitmap subtitles are unsupported, no OCR is performed, and ASS/SSA styling may be lost.  
-- 🧩 Creates **`master.m3u8`** with multiple languages and quality levels only after successful processing and validation of output files, durations, timestamps, and sampled segment decoding.  
-- ⚙️ Processes video variants sequentially, followed by audio tracks and subtitles. H.264 video encoding via **NVIDIA NVENC**, **Apple VideoToolbox**, or **CPU/libx264 slow**; HLS version **6** for video, audio, and master playlists, version **3** for subtitles. Video and audio segments have a target duration of **2 seconds**.  
+- 🧩 Creates **`master.m3u8`** with multiple languages, quality levels, measured stream bitrates, and a build metadata comment only after successful processing and validation of output files, durations, timestamps, and sampled segment decoding.  
+- ⚙️ Single-pass processing of all video variants, followed by audio tracks and subtitles. H.264 video encoding via **NVIDIA NVENC**, **Apple VideoToolbox**, or **CPU/libx264 slow**; HLS version **6** for video, audio, and master playlists, version **3** for subtitles. Video and audio segments have a target duration of **2 seconds**.  
 - 🧹 Removes source `.mkv` files only after successful processing and master creation; sources are retained on failure.
 
 ### Usage:
@@ -85,5 +85,4 @@ supporting multiple resolutions, audio tracks, and subtitles.
 
 ---
 
-⚡ **Project version:** v1.1.0  
 📦 **Dependencies:** Python, `colorama` (`python3 -m pip install -r requirements.txt`); separately installed `ffmpeg` and `ffprobe` available in `PATH`. Hardware encoding requires compatible hardware, drivers, and an FFmpeg build with the selected encoder.
